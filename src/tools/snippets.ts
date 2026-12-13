@@ -100,7 +100,7 @@ function snippetHash(code: string): string {
 }
 
 function snippetId(value: unknown): number {
-  if (!Number.isSafeInteger(value) || (value as number) < 1) {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
     throw new Error('A valid positive integer snippet_id is required.');
   }
   return value as number;
@@ -273,8 +273,8 @@ Object.assign(snippetHandlers, {
     const page = a.page === undefined ? 1 : a.page;
     const perPage = a.per_page === undefined ? 50 : a.per_page;
     const status = a.status === undefined ? 'all' : a.status;
-    if (!Number.isSafeInteger(page) || (page as number) < 1 ||
-        !Number.isSafeInteger(perPage) || (perPage as number) < 1 || (perPage as number) > 100 ||
+    if (typeof page !== 'number' || !Number.isSafeInteger(page) || page < 1 ||
+        typeof perPage !== 'number' || !Number.isSafeInteger(perPage) || perPage < 1 || perPage > 100 ||
         !['all', 'active', 'inactive'].includes(String(status))) {
       throw new Error('Invalid page, per_page or status filter.');
     }
