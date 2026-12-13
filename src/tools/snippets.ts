@@ -31,7 +31,7 @@ export const snippetTools: any[] = [
   }
 ];
 
-export const snippetHandlers = {
+export const snippetHandlers: Record<string, (args: any) => Promise<any>> = {
   add_wp_code_snippet: async (argumentsJson: any) => {
     const { title, code, description, scope } = argumentsJson;
 
