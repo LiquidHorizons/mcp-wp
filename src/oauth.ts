@@ -15,6 +15,7 @@ const CONSENT_KEY = createHmac('sha256', SECRET).update('lh-mcp-oauth-v1-consent
 const COOKIE = '__Host-lh_mcp_csrf';
 const MAX_AUTH = 500;
 const FIVE_MIN = 5 * 60 * 1000;
+const CONSENT_LIFETIME = 15 * 60 * 1000;
 
 type Pending = {
   clientId: string; redirectUri: string; state: string; challenge: string;
@@ -56,7 +57,7 @@ function openConsent(tx: string): Pending | null {
     const p = JSON.parse(raw.toString('utf8')) as Pending;
     const now = Date.now();
     if (!p || typeof p !== 'object' || !Number.isFinite(p.expires) ||
-        p.expires <= now || p.expires > now + FIVE_MIN ||
+        p.expires <= now || p.expires > now + CONSENT_LIFETIME ||
         typeof p.csrf !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(p.csrf) ||
         !clientUrlAllowed(p.clientId) || typeof p.redirectUri !== 'string' ||
         typeof p.challenge !== 'string' || !/^[A-Za-z0-9_-]{43,128}$/.test(p.challenge) ||
@@ -191,8 +192,8 @@ export function installOAuth(app: Express): RequestHandler {
     }
     if (usedConsent.size >= MAX_AUTH) { oauthError(res, 429, 'slow_down'); return; }
     const csrf = random();
-    const tx = sealConsent({ clientId, redirectUri, state, challenge, scope, resource, csrf, expires: Date.now() + FIVE_MIN });
-    res.cookie(COOKIE, csrf, { httpOnly: true, secure: true, sameSite: 'lax', path: '/', maxAge: FIVE_MIN });
+    const tx = sealConsent({ clientId, redirectUri, state, challenge, scope, resource, csrf, expires: Date.now() + CONSENT_LIFETIME });
+    res.cookie(COOKIE, csrf, { httpOnly: true, secure: true, sameSite: 'lax', path: '/', maxAge: CONSENT_LIFETIME });
     res.type('html').send(authPage(tx, csrf));
   });
 
