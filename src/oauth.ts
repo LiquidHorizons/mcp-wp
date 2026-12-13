@@ -186,8 +186,12 @@ export function installOAuth(app: Express): RequestHandler {
     if (value(req.query.response_type) !== 'code' ||
         value(req.query.code_challenge_method) !== 'S256' ||
         !/^[A-Za-z0-9_-]{43,128}$/.test(challenge) ||
-        state.length > 2048 || scope !== SCOPE || resource !== RESOURCE ||
-        !await validateClient(clientId, redirectUri)) {
+        state.length > 2048 || scope !== SCOPE || resource !== RESOURCE) {
+      console.warn('OAuth authorize request rejected: parameters');
+      oauthError(res, 400, 'invalid_request'); return;
+    }
+    if (!await validateClient(clientId, redirectUri)) {
+      console.warn('OAuth authorize request rejected: client_metadata');
       oauthError(res, 400, 'invalid_request'); return;
     }
     if (usedConsent.size >= MAX_AUTH) { oauthError(res, 429, 'slow_down'); return; }
