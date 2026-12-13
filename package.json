@@ -17,7 +17,7 @@
     "dev": "tsx watch src/server.ts",
     "clean": "rimraf build",
     "prepare": "npm run build",
-    "test": "tsx --test src/oauth.test.ts"
+    "test": "tsx --test src/oauth.test.ts src/tools/snippet-management.test.ts"
   },
   "keywords": [
     "wordpress",
