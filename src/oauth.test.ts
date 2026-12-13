@@ -142,6 +142,51 @@ test('in-app browser without cookies can approve when one-time CSRF and same-ori
   assert.equal(approved.status, 302);
 });
 
+test('ChatGPT embedded and opaque-origin OAuth windows approve with valid nonce, even without cookies', async () => {
+  for (const origin of ['null', 'https://chatgpt.com']) {
+    const query = new URLSearchParams({
+      response_type: 'code', client_id: CLIENT, redirect_uri: REDIRECT,
+      code_challenge: 'a'.repeat(43), code_challenge_method: 'S256',
+      resource: RESOURCE, scope: 'wordpress:admin',
+    });
+    const page = await originalFetch(BASE + '/authorize?' + query);
+    assert.equal(page.status, 200);
+    const html = await page.text();
+    const tx = /name="tx" value="([^"]+)"/.exec(html)?.[1];
+    const csrf = /name="csrf" value="([^"]+)"/.exec(html)?.[1];
+    assert(tx && csrf);
+    const approved = await originalFetch(BASE + '/authorize', {
+      method: 'POST', redirect: 'manual',
+      headers: { 'content-type': 'application/x-www-form-urlencoded',
+        origin, 'sec-fetch-site': 'cross-site' },
+      body: new URLSearchParams({ tx, csrf, key: process.env.MCP_AUTH_TOKEN || '' }),
+    });
+    assert.equal(approved.status, 302, 'embedded consent should work with ' + origin);
+  }
+});
+
+test('embedded origin cannot bypass server-held CSRF nonce even with valid owner key', async () => {
+  const query = new URLSearchParams({
+    response_type: 'code', client_id: CLIENT, redirect_uri: REDIRECT,
+    code_challenge: 'a'.repeat(43), code_challenge_method: 'S256',
+    resource: RESOURCE, scope: 'wordpress:admin',
+  });
+  const page = await originalFetch(BASE + '/authorize?' + query);
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  const tx = /name="tx" value="([^"]+)"/.exec(html)?.[1];
+  assert(tx);
+  const denied = await originalFetch(BASE + '/authorize', {
+    method: 'POST', redirect: 'manual',
+    headers: { 'content-type': 'application/x-www-form-urlencoded',
+      origin: 'null', 'sec-fetch-site': 'cross-site' },
+    body: new URLSearchParams({ tx, csrf: 'invalid-csrf',
+      key: process.env.MCP_AUTH_TOKEN || '' }),
+  });
+  assert.equal(denied.status, 400);
+  assert.deepEqual(await denied.json(), { error: 'invalid_request' });
+});
+
 test('even valid transaction and cookie cannot approve from cross-origin browser', async () => {
   const query = new URLSearchParams({
     response_type: 'code', client_id: CLIENT, redirect_uri: REDIRECT,
