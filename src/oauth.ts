@@ -183,10 +183,13 @@ export function installOAuth(app: Express): RequestHandler {
       console.warn('OAuth authorization request denied:', !p ? 'consent_expired_or_missing' : 'consent_csrf');
       oauthError(res, 400, 'invalid_request'); return;
     }
-    // Some in-app OAuth browsers discard newly set cookies during the consent
-    // popup. The server-held one-time transaction + CSRF nonce is still required.
-    // Accept a verified same-origin browser POST even without its optional cookie;
-    // reject explicitly cross-origin posts and cross-site Fetch Metadata.
+    // Embedded OAuth browsers can present the consent page with an opaque
+    // Origin ("null") or ChatGPT origin and cross-site Fetch Metadata, even though
+    // the form is served by this bridge. The unpredictable, server-held one-time
+    // transaction AND matching 256-bit CSRF nonce are required before the owner
+    // key can be verified; the owner's key is never sent to ChatGPT.
+    // Keep denying unexpected named origins. Do not rely on optional cookies or
+    // fetch metadata as mandatory proof for these known embedded contexts.
     const browserOrigin = req.get('origin');
     const fetchSite = req.get('sec-fetch-site');
     const cookies = req.get('cookie') || '';
@@ -201,12 +204,18 @@ export function installOAuth(app: Express): RequestHandler {
         refererMatches = u.origin === ORIGIN && u.pathname === '/authorize';
       } catch { /* invalid referrer cannot establish same-origin context */ }
     }
-    const explicitCrossOrigin = (!!browserOrigin && browserOrigin !== ORIGIN) ||
-      (!!fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none');
-    const verifiedSameOrigin = browserOrigin === ORIGIN || refererMatches || cookieMatches;
-    if (explicitCrossOrigin || !verifiedSameOrigin) {
-      // No credential values, transaction IDs, or session cookies are logged.
-      console.warn('OAuth consent denied:', explicitCrossOrigin ? 'origin_policy' : 'browser_context');
+    const embeddedOrigin = browserOrigin === 'null' || browserOrigin === 'https://chatgpt.com';
+    const trustedOrigin = browserOrigin === ORIGIN || embeddedOrigin;
+    const explicitlyUntrusted = !!browserOrigin && !trustedOrigin;
+    const verifiedContext = trustedOrigin || refererMatches || cookieMatches;
+    // Modern embedded OAuth browser views may report sec-fetch-site=cross-site
+    // for the consent submission. It is not a substitute for our one-time nonce,
+    // so retain it only as safe diagnostic context, never a hard failure.
+    if (explicitlyUntrusted || !verifiedContext) {
+      const reason = explicitlyUntrusted ? 'unexpected_origin' : 'missing_browser_context';
+      console.warn('OAuth consent denied:', reason,
+        'fetchSiteKind=' + (fetchSite === 'cross-site' ? 'cross-site' :
+          fetchSite === 'same-origin' ? 'same-origin' : 'other'));
       oauthError(res, 403, 'access_denied'); return;
     }
     const ip = req.ip || 'unknown';
