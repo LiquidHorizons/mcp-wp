@@ -34,10 +34,9 @@ export const snippetHandlers = {
   add_wp_code_snippet: async (argumentsJson: any) => {
     const { title, code, description, scope } = argumentsJson;
 
-    // Pulling matching environment variable patterns from your existing config setup
     const wpApiUrl = process.env.WORDPRESS_API_URL;
     const username = process.env.WORDPRESS_USERNAME;
-    const appPassword = process.env.WORDPRESS_APPLICATION_PASSWORD;
+    const appPassword = process.env.WORDPRESS_APPLICATION_PASSWORD || process.env.WORDPRESS_PASSWORD;
 
     if (!wpApiUrl || !username || !appPassword) {
       return {
@@ -46,8 +45,9 @@ export const snippetHandlers = {
       };
     }
 
+    const baseUrl = wpApiUrl.replace(/\/wp-json\/?$/, "").replace(/\/$/, "");
     try {
-      const response = await fetch(`${wpApiUrl}/wp-json/liquid-horizons/v1/snippets`, {
+      const response = await fetch(`${baseUrl}/wp-json/liquid-horizons/v1/snippets`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
