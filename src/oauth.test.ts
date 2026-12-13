@@ -68,6 +68,12 @@ test('authorization code + S256 PKCE, single-use token exchange and protected to
     resource: RESOURCE, scope: 'wordpress:admin', state: 'client-generated-state' });
   const page = await originalFetch(BASE + '/authorize?' + query);
   assert.equal(page.status, 200);
+  // Chrome also checks CSP form-action on the *302 redirect* following POST:
+  // restricting to 'self' alone silently blocks navigation to ChatGPT.
+  const csp = page.headers.get('content-security-policy') || '';
+  assert.match(csp, /form-action 'self' https:\/\/chatgpt\.com;/);
+  assert.doesNotMatch(csp, /form-action[^;]*\*/);
+  assert.match(csp, /default-src 'none'/);
   const html = await page.text();
   const tx = /name="tx" value="([^"]+)"/.exec(html)?.[1];
   const csrf = /name="csrf" value="([^"]+)"/.exec(html)?.[1];
