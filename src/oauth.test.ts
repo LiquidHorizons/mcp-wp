@@ -214,3 +214,74 @@ test('even valid transaction and cookie cannot approve from cross-origin browser
   });
   assert.equal(noOriginNoCookie.status, 403);
 });
+
+
+test('sealed OAuth consent survives a fresh application module (simulated Render restart)', async () => {
+  const query = new URLSearchParams({
+    response_type: 'code', client_id: CLIENT, redirect_uri: REDIRECT,
+    code_challenge: 'a'.repeat(43), code_challenge_method: 'S256',
+    resource: RESOURCE, scope: 'wordpress:admin', state: 'restart-test',
+  });
+  const page = await originalFetch(BASE + '/authorize?' + query);
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  const tx = /name="tx" value="([^"]+)"/.exec(html)?.[1];
+  const csrf = /name="csrf" value="([^"]+)"/.exec(html)?.[1];
+  assert(tx && csrf && tx.startsWith('v1.'), 'consent state must be an authenticated sealed grant');
+  assert(!tx.includes('restart-test') && !tx.includes('chatgpt.com'));
+
+  // A new module has independent in-memory maps, as after a process restart.
+  const path = './oauth.js?restart=' + randomBytes(8).toString('hex');
+  const restartedModule = await import(path);
+  const freshApp = express();
+  restartedModule.installOAuth(freshApp);
+  const freshServer: Server = await new Promise(resolve => {
+    const s = freshApp.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  try {
+    const adr = freshServer.address();
+    assert(adr && typeof adr !== 'string');
+    const consent = await originalFetch('http://127.0.0.1:' + adr.port + '/authorize', {
+      method: 'POST', redirect: 'manual',
+      headers: { 'content-type': 'application/x-www-form-urlencoded',
+        origin: 'https://lh-mcp-bridge.onrender.com', 'sec-fetch-site': 'same-origin' },
+      body: new URLSearchParams({ tx, csrf, key: process.env.MCP_AUTH_TOKEN || '' }),
+    });
+    assert.equal(consent.status, 302, 'consent should survive loss of original process');
+    assert.equal(new URL(consent.headers.get('location') || '').searchParams.get('state'), 'restart-test');
+    const replay = await originalFetch('http://127.0.0.1:' + adr.port + '/authorize', {
+      method: 'POST', redirect: 'manual',
+      headers: { 'content-type': 'application/x-www-form-urlencoded',
+        origin: 'https://lh-mcp-bridge.onrender.com' },
+      body: new URLSearchParams({ tx, csrf, key: process.env.MCP_AUTH_TOKEN || '' }),
+    });
+    assert.equal(replay.status, 400, 'same consent cannot be redeemed twice in same instance');
+  } finally {
+    await new Promise<void>((resolve, reject) => freshServer.close(err => err ? reject(err) : resolve()));
+  }
+});
+
+test('tampered encrypted OAuth consent is rejected before password validation', async () => {
+  const query = new URLSearchParams({
+    response_type: 'code', client_id: CLIENT, redirect_uri: REDIRECT,
+    code_challenge: 'a'.repeat(43), code_challenge_method: 'S256',
+    resource: RESOURCE, scope: 'wordpress:admin',
+  });
+  const page = await originalFetch(BASE + '/authorize?' + query);
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  const tx = /name="tx" value="([^"]+)"/.exec(html)?.[1];
+  const csrf = /name="csrf" value="([^"]+)"/.exec(html)?.[1];
+  assert(tx && csrf && tx.startsWith('v1.'));
+  const parts = tx.split('.');
+  assert.equal(parts.length, 4);
+  parts[2] = (parts[2][0] === 'A' ? 'B' : 'A') + parts[2].slice(1);
+  const denied = await originalFetch(BASE + '/authorize', {
+    method: 'POST', redirect: 'manual',
+    headers: { 'content-type': 'application/x-www-form-urlencoded',
+      origin: 'https://lh-mcp-bridge.onrender.com' },
+    body: new URLSearchParams({ tx: parts.join('.'), csrf, key: process.env.MCP_AUTH_TOKEN || '' }),
+  });
+  assert.equal(denied.status, 400);
+  assert.deepEqual(await denied.json(), { error: 'invalid_request' });
+});
