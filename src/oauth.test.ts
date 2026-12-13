@@ -169,3 +169,44 @@ test('even valid transaction and cookie cannot approve from cross-origin browser
   });
   assert.equal(noOriginNoCookie.status, 403);
 });
+
+test('sealed consent form remains valid across a new Express handler and rejects replay', async () => {
+  const query = new URLSearchParams({
+    response_type: 'code', client_id: CLIENT, redirect_uri: REDIRECT,
+    code_challenge: 'a'.repeat(43), code_challenge_method: 'S256',
+    resource: RESOURCE, scope: 'wordpress:admin',
+  });
+  const opened = await originalFetch(BASE + '/authorize?' + query);
+  assert.equal(opened.status, 200);
+  const html = await opened.text();
+  const tx = /name="tx" value="([^"]+)"/.exec(html)?.[1];
+  const csrf = /name="csrf" value="([^"]+)"/.exec(html)?.[1];
+  assert(tx && csrf);
+  assert(tx.length > 80, 'consent transaction is sealed rather than a memory-only nonce');
+
+  // Separate Express server has not seen the original GET.
+  const secondApp = express();
+  installOAuth(secondApp);
+  const secondServer: Server = await new Promise(resolve => {
+    const s = secondApp.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const port = secondServer.address();
+  assert(port && typeof port !== 'string');
+  const secondUrl = 'http://127.0.0.1:' + port.port;
+  try {
+    const post = (theTx: string) => originalFetch(secondUrl + '/authorize', {
+      method: 'POST', redirect: 'manual',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://lh-mcp-bridge.onrender.com' },
+      body: new URLSearchParams({ tx: theTx, csrf, key: process.env.MCP_AUTH_TOKEN || '' }),
+    });
+    const first = await post(tx);
+    assert.equal(first.status, 302);
+    const replay = await post(tx);
+    assert.equal(replay.status, 400);
+    assert.deepEqual(await replay.json(), { error: 'invalid_request' });
+    const corrupted = await post(tx.slice(0, -2) + (tx.endsWith('aa') ? 'bb' : 'aa'));
+    assert.equal(corrupted.status, 400);
+  } finally {
+    await new Promise<void>(resolve => secondServer.close(() => resolve()));
+  }
+});

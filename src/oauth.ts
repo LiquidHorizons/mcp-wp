@@ -1,5 +1,5 @@
 import type { Express, Request, RequestHandler, Response } from 'express';
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import express from 'express';
 
 // Private, single-owner OAuth 2.1 authorization server for Liquid Horizons.
@@ -11,16 +11,20 @@ const RESOURCE = ORIGIN + '/sse';
 const SCOPE = 'wordpress:admin';
 const SECRET = process.env.MCP_AUTH_TOKEN || '';
 const KEY = createHmac('sha256', SECRET).update('lh-mcp-oauth-v1-access-token').digest();
+const CONSENT_KEY = createHmac('sha256', SECRET).update('lh-mcp-oauth-v1-consent').digest();
 const COOKIE = '__Host-lh_mcp_csrf';
 const MAX_AUTH = 500;
 const FIVE_MIN = 5 * 60 * 1000;
+const CONSENT_LIFETIME = 15 * 60 * 1000;
 
 type Pending = {
   clientId: string; redirectUri: string; state: string; challenge: string;
   scope: string; resource: string; csrf: string; expires: number;
 };
 type AuthCode = Omit<Pending, 'csrf' | 'state'> & { expires: number };
-const pending = new Map<string, Pending>();
+// One-time consent transaction is sealed with AES-GCM, not held solely in memory.
+// This survives a Render restart between opening the login form and submitting it.
+const usedConsent = new Map<string, number>();
 const codes = new Map<string, AuthCode>();
 const failures = new Map<string, { count: number; expires: number }>();
 
@@ -32,10 +36,36 @@ function equal(a: string, b: string): boolean {
 function value(v: unknown): string { return typeof v === 'string' ? v : ''; }
 function clean(): void {
   const now = Date.now();
-  for (const [k, v] of pending) if (v.expires < now) pending.delete(k);
+  for (const [k, expires] of usedConsent) if (expires < now) usedConsent.delete(k);
   for (const [k, v] of codes) if (v.expires < now) codes.delete(k);
   for (const [k, v] of failures) if (v.expires < now) failures.delete(k);
 }
+function sealConsent(data: Pending): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', CONSENT_KEY, iv);
+  const encrypted = Buffer.concat([cipher.update(JSON.stringify(data), 'utf8'), cipher.final()]);
+  return Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString('base64url');
+}
+function openConsent(tx: string): Pending | null {
+  if (tx.length < 50 || tx.length > 8192 || !/^[A-Za-z0-9_-]+$/.test(tx)) return null;
+  try {
+    const buf = Buffer.from(tx, 'base64url');
+    if (buf.length < 29) return null;
+    const decipher = createDecipheriv('aes-256-gcm', CONSENT_KEY, buf.subarray(0, 12));
+    decipher.setAuthTag(buf.subarray(12, 28));
+    const raw = Buffer.concat([decipher.update(buf.subarray(28)), decipher.final()]);
+    const p = JSON.parse(raw.toString('utf8')) as Pending;
+    const now = Date.now();
+    if (!p || typeof p !== 'object' || !Number.isFinite(p.expires) ||
+        p.expires <= now || p.expires > now + CONSENT_LIFETIME ||
+        typeof p.csrf !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(p.csrf) ||
+        !clientUrlAllowed(p.clientId) || typeof p.redirectUri !== 'string' ||
+        typeof p.challenge !== 'string' || !/^[A-Za-z0-9_-]{43,128}$/.test(p.challenge) ||
+        p.scope !== SCOPE || p.resource !== RESOURCE || typeof p.state !== 'string') return null;
+    return p;
+  } catch { return null; }
+}
+
 function secure(res: Response): void {
   res.set({
     'Cache-Control': 'no-store',
@@ -156,14 +186,18 @@ export function installOAuth(app: Express): RequestHandler {
     if (value(req.query.response_type) !== 'code' ||
         value(req.query.code_challenge_method) !== 'S256' ||
         !/^[A-Za-z0-9_-]{43,128}$/.test(challenge) ||
-        state.length > 2048 || scope !== SCOPE || resource !== RESOURCE ||
-        !await validateClient(clientId, redirectUri)) {
+        state.length > 2048 || scope !== SCOPE || resource !== RESOURCE) {
+      console.warn('OAuth authorize request rejected: parameters');
       oauthError(res, 400, 'invalid_request'); return;
     }
-    if (pending.size >= MAX_AUTH) { oauthError(res, 429, 'slow_down'); return; }
-    const tx = random(), csrf = random();
-    pending.set(tx, { clientId, redirectUri, state, challenge, scope, resource, csrf, expires: Date.now() + FIVE_MIN });
-    res.cookie(COOKIE, csrf, { httpOnly: true, secure: true, sameSite: 'lax', path: '/', maxAge: FIVE_MIN });
+    if (!await validateClient(clientId, redirectUri)) {
+      console.warn('OAuth authorize request rejected: client_metadata');
+      oauthError(res, 400, 'invalid_request'); return;
+    }
+    if (usedConsent.size >= MAX_AUTH) { oauthError(res, 429, 'slow_down'); return; }
+    const csrf = random();
+    const tx = sealConsent({ clientId, redirectUri, state, challenge, scope, resource, csrf, expires: Date.now() + CONSENT_LIFETIME });
+    res.cookie(COOKIE, csrf, { httpOnly: true, secure: true, sameSite: 'lax', path: '/', maxAge: CONSENT_LIFETIME });
     res.type('html').send(authPage(tx, csrf));
   });
 
@@ -171,8 +205,16 @@ export function installOAuth(app: Express): RequestHandler {
     secure(res);
     clean();
     const tx = value(req.body?.tx), csrf = value(req.body?.csrf);
-    const p = pending.get(tx);
-    if (!p || !csrf || !equal(csrf, p.csrf)) { oauthError(res, 400, 'invalid_request'); return; }
+    const p = openConsent(tx);
+    if (!p || !csrf || !equal(csrf, p.csrf)) {
+      console.warn('OAuth consent rejected: expired_or_invalid_transaction');
+      oauthError(res, 400, 'invalid_request'); return;
+    }
+    const transactionId = createHash('sha256').update(tx).digest('hex');
+    if (usedConsent.has(transactionId)) {
+      console.warn('OAuth consent rejected: already_redeemed');
+      oauthError(res, 400, 'invalid_request'); return;
+    }
     // Some in-app OAuth browsers discard newly set cookies during the consent
     // popup. The server-held one-time transaction + CSRF nonce is still required.
     // Accept a verified same-origin browser POST even without its optional cookie;
@@ -209,7 +251,7 @@ export function installOAuth(app: Express): RequestHandler {
       return;
     }
     failures.delete(ip);
-    pending.delete(tx);
+    usedConsent.set(transactionId, p.expires);
     const code = random();
     codes.set(code, { clientId: p.clientId, redirectUri: p.redirectUri, challenge: p.challenge,
       scope: p.scope, resource: p.resource, expires: Date.now() + FIVE_MIN });
