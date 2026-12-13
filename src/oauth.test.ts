@@ -119,3 +119,53 @@ test('reject login without matching CSRF and reject arbitrary bearer secret', as
     body: new URLSearchParams({ tx: 'fake', csrf: 'fake', key: process.env.MCP_AUTH_TOKEN || '' }) });
   assert.equal(unauthorizedPost.status, 400);
 });
+
+test('in-app browser without cookies can approve when one-time CSRF and same-origin POST match', async () => {
+  const query = new URLSearchParams({
+    response_type: 'code', client_id: CLIENT, redirect_uri: REDIRECT,
+    code_challenge: 'a'.repeat(43), code_challenge_method: 'S256',
+    resource: RESOURCE, scope: 'wordpress:admin',
+  });
+  const page = await originalFetch(BASE + '/authorize?' + query);
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  const tx = /name="tx" value="([^"]+)"/.exec(html)?.[1];
+  const csrf = /name="csrf" value="([^"]+)"/.exec(html)?.[1];
+  assert(tx && csrf);
+
+  const approved = await originalFetch(BASE + '/authorize', {
+    method: 'POST', redirect: 'manual',
+    headers: { 'content-type': 'application/x-www-form-urlencoded',
+      origin: 'https://lh-mcp-bridge.onrender.com', 'sec-fetch-site': 'same-origin' },
+    body: new URLSearchParams({ tx, csrf, key: process.env.MCP_AUTH_TOKEN || '' }),
+  });
+  assert.equal(approved.status, 302);
+});
+
+test('even valid transaction and cookie cannot approve from cross-origin browser', async () => {
+  const query = new URLSearchParams({
+    response_type: 'code', client_id: CLIENT, redirect_uri: REDIRECT,
+    code_challenge: 'a'.repeat(43), code_challenge_method: 'S256',
+    resource: RESOURCE, scope: 'wordpress:admin',
+  });
+  const page = await originalFetch(BASE + '/authorize?' + query);
+  const html = await page.text();
+  const tx = /name="tx" value="([^"]+)"/.exec(html)?.[1];
+  const csrf = /name="csrf" value="([^"]+)"/.exec(html)?.[1];
+  const cookie = page.headers.get('set-cookie')?.split(';')[0];
+  assert(tx && csrf && cookie);
+  const body = new URLSearchParams({ tx, csrf, key: process.env.MCP_AUTH_TOKEN || '' });
+  const wrongOrigin = await originalFetch(BASE + '/authorize', {
+    method: 'POST', redirect: 'manual',
+    headers: { 'content-type': 'application/x-www-form-urlencoded',
+      cookie, origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' },
+    body,
+  });
+  assert.equal(wrongOrigin.status, 403);
+  assert.deepEqual(await wrongOrigin.json(), { error: 'access_denied' });
+  const noOriginNoCookie = await originalFetch(BASE + '/authorize', {
+    method: 'POST', redirect: 'manual',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' }, body,
+  });
+  assert.equal(noOriginNoCookie.status, 403);
+});
