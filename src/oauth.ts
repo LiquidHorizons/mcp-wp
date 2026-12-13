@@ -153,13 +153,20 @@ export function installOAuth(app: Express): RequestHandler {
     const state = value(req.query.state), challenge = value(req.query.code_challenge);
     const scope = value(req.query.scope) || SCOPE;
     const resource = value(req.query.resource) || RESOURCE;
-    if (value(req.query.response_type) !== 'code' ||
-        value(req.query.code_challenge_method) !== 'S256' ||
-        !/^[A-Za-z0-9_-]{43,128}$/.test(challenge) ||
-        state.length > 2048 || scope !== SCOPE || resource !== RESOURCE ||
-        !await validateClient(clientId, redirectUri)) {
-      oauthError(res, 400, 'invalid_request'); return;
-    }
+    // Log only a fixed diagnostic category; never log OAuth URL parameters,
+    // client identifiers, redirect values, codes, cookies, or authorization keys.
+    const reject = (reason: string): void => {
+      console.warn('OAuth authorization request denied:', reason);
+      oauthError(res, 400, 'invalid_request');
+    };
+    if (value(req.query.response_type) !== 'code') { reject('response_type'); return; }
+    if (value(req.query.code_challenge_method) !== 'S256' ||
+        !/^[A-Za-z0-9_-]{43,128}$/.test(challenge)) { reject('pkce'); return; }
+    if (state.length > 2048) { reject('state_length'); return; }
+    if (scope !== SCOPE) { reject('scope'); return; }
+    if (resource !== RESOURCE) { reject('resource'); return; }
+    if (!clientUrlAllowed(clientId)) { reject('client_id'); return; }
+    if (!await validateClient(clientId, redirectUri)) { reject('client_metadata_or_redirect'); return; }
     if (pending.size >= MAX_AUTH) { oauthError(res, 429, 'slow_down'); return; }
     const tx = random(), csrf = random();
     pending.set(tx, { clientId, redirectUri, state, challenge, scope, resource, csrf, expires: Date.now() + FIVE_MIN });
@@ -172,7 +179,10 @@ export function installOAuth(app: Express): RequestHandler {
     clean();
     const tx = value(req.body?.tx), csrf = value(req.body?.csrf);
     const p = pending.get(tx);
-    if (!p || !csrf || !equal(csrf, p.csrf)) { oauthError(res, 400, 'invalid_request'); return; }
+    if (!p || !csrf || !equal(csrf, p.csrf)) {
+      console.warn('OAuth authorization request denied:', !p ? 'consent_expired_or_missing' : 'consent_csrf');
+      oauthError(res, 400, 'invalid_request'); return;
+    }
     // Some in-app OAuth browsers discard newly set cookies during the consent
     // popup. The server-held one-time transaction + CSRF nonce is still required.
     // Accept a verified same-origin browser POST even without its optional cookie;
