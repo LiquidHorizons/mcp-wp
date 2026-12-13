@@ -11,6 +11,7 @@ import { siteManagementTools, siteManagementHandlers } from './site-management.j
 import { blockTools, blockHandlers } from './blocks.js';
 import { updateBlockTool } from "./gutenberg-blocks.js";
 import { snippetTools, snippetHandlers } from './snippets.js';
+import { snippetManagementTools, snippetManagementHandlers } from './snippet-management.js';
 
 // Use any[] because most existing tools use JSON Schema,
 // while blocks.ts now uses Zod for MCP SDK compatibility.
@@ -26,6 +27,7 @@ export const allTools: any[] = [
   ...siteManagementTools,
   ...blockTools,
   ...snippetTools,
+  ...snippetManagementTools,
   updateBlockTool,
 ];
 
@@ -41,5 +43,6 @@ export const toolHandlers: any = {
   ...siteManagementHandlers,
   ...blockHandlers,
   ...snippetHandlers,
+  ...snippetManagementHandlers,
   update_block_by_name: updateBlockTool.execute,
 };
