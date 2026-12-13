@@ -1,0 +1,51 @@
+name: Live WordPress MCP OAuth smoke test
+
+on:
+  push:
+    branches: [feature/secure-meta-ads]
+
+permissions:
+  contents: read
+
+jobs:
+  live-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check discovery, legacy closure, and real ChatGPT CIMD login
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          const root='https://lh-mcp-bridge.onrender.com';
+          const get=(path, opts={})=>fetch(root+path,{signal:AbortSignal.timeout(30000),...opts});
+          const rm=await get('/.well-known/oauth-protected-resource/sse');
+          assert.equal(rm.status,200, 'Protected resource metadata HTTP status');
+          const resource=await rm.json();
+          assert.equal(resource.resource,root+'/sse');
+          assert.deepEqual(resource.authorization_servers,[root]);
+          const am=await get('/.well-known/oauth-authorization-server');
+          assert.equal(am.status,200,'Authorization server metadata HTTP status');
+          const authorization=await am.json();
+          assert.equal(authorization.issuer,root);
+          assert.deepEqual(authorization.code_challenge_methods_supported,['S256']);
+          const anonymous=await get('/sse');
+          assert.equal(anonymous.status,401,'Anonymous SSE must be denied');
+          assert.match(anonymous.headers.get('www-authenticate')||'',/resource_metadata/);
+          const sharedSecret=await get('/sse',{headers:{Authorization:'Bearer nonsense'}});
+          assert.equal(sharedSecret.status,401,'Invalid shared secret must be denied');
+          const posts=await get('/messages',{method:'POST',headers:{'content-type':'application/json'},body:'{}'});
+          assert.equal(posts.status,401,'Anonymous POST /messages must be denied');
+          const q=new URLSearchParams({
+            response_type:'code',client_id:'https://chatgpt.com/oauth/client.json',
+            redirect_uri:'https://chatgpt.com/connector_platform_oauth_redirect',
+            code_challenge:'a'.repeat(43),code_challenge_method:'S256',
+            state:'smoke-test',resource:root+'/sse',scope:'wordpress:admin'
+          });
+          const page=await get('/authorize?'+q);
+          assert.equal(page.status,200,'ChatGPT client metadata and redirect must validate');
+          assert.match(await page.text(),/Connect Liquid Horizons/);
+          console.log('Live OAuth discovery + protected endpoint checks PASSED');
+          NODE
