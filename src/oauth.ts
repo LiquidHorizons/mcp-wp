@@ -173,11 +173,30 @@ export function installOAuth(app: Express): RequestHandler {
     const tx = value(req.body?.tx), csrf = value(req.body?.csrf);
     const p = pending.get(tx);
     if (!p || !csrf || !equal(csrf, p.csrf)) { oauthError(res, 400, 'invalid_request'); return; }
+    // Some in-app OAuth browsers discard newly set cookies during the consent
+    // popup. The server-held one-time transaction + CSRF nonce is still required.
+    // Accept a verified same-origin browser POST even without its optional cookie;
+    // reject explicitly cross-origin posts and cross-site Fetch Metadata.
     const browserOrigin = req.get('origin');
+    const fetchSite = req.get('sec-fetch-site');
     const cookies = req.get('cookie') || '';
     const csrfCookie = cookies.split(';').map(s => s.trim()).find(s => s.startsWith(COOKIE + '='));
     const cookieValue = csrfCookie ? csrfCookie.substring(COOKIE.length + 1) : '';
-    if ((browserOrigin && browserOrigin !== ORIGIN) || !cookieValue || !equal(cookieValue, csrf)) {
+    const cookieMatches = !!cookieValue && equal(cookieValue, csrf);
+    let refererMatches = false;
+    const referer = req.get('referer');
+    if (referer) {
+      try {
+        const u = new URL(referer);
+        refererMatches = u.origin === ORIGIN && u.pathname === '/authorize';
+      } catch { /* invalid referrer cannot establish same-origin context */ }
+    }
+    const explicitCrossOrigin = (!!browserOrigin && browserOrigin !== ORIGIN) ||
+      (!!fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none');
+    const verifiedSameOrigin = browserOrigin === ORIGIN || refererMatches || cookieMatches;
+    if (explicitCrossOrigin || !verifiedSameOrigin) {
+      // No credential values, transaction IDs, or session cookies are logged.
+      console.warn('OAuth consent denied:', explicitCrossOrigin ? 'origin_policy' : 'browser_context');
       oauthError(res, 403, 'access_denied'); return;
     }
     const ip = req.ip || 'unknown';
