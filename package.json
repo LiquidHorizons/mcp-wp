@@ -16,7 +16,8 @@
     "start": "node ./build/server.js",
     "dev": "tsx watch src/server.ts",
     "clean": "rimraf build",
-    "prepare": "npm run build"
+    "prepare": "npm run build",
+    "test": "tsx --test src/oauth.test.ts"
   },
   "keywords": [
     "wordpress",
