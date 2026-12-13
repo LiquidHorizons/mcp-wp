@@ -9,6 +9,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { allTools, toolHandlers } from './tools/index.js';
 import { z } from 'zod';
+import { installOAuth } from './oauth.js';
 
 const server = new McpServer({
   name: 'wordpress',
@@ -122,6 +123,11 @@ async function main() {
     if (process.env.PORT) {
       const express = await import('express');
       const app = express.default();
+
+      // OAuth 2.1 protected resource and authorization server (ChatGPT CIMD + PKCE).
+      // No raw MCP_AUTH_TOKEN bypass: every remote tool call requires an OAuth access token.
+      const requireOAuth = installOAuth(app);
+      app.use(['/sse', '/messages'], requireOAuth);
 
       const transports: Record<string, any> = {};
 
