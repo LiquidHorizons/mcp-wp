@@ -1,5 +1,5 @@
 import type { Express, Request, RequestHandler, Response } from 'express';
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import express from 'express';
 
 // Private, single-owner OAuth 2.1 authorization server for Liquid Horizons.
@@ -11,6 +11,7 @@ const RESOURCE = ORIGIN + '/sse';
 const SCOPE = 'wordpress:admin';
 const SECRET = process.env.MCP_AUTH_TOKEN || '';
 const KEY = createHmac('sha256', SECRET).update('lh-mcp-oauth-v1-access-token').digest();
+const CONSENT_KEY = createHmac('sha256', SECRET).update('lh-mcp-oauth-consent-aes256gcm-v1').digest();
 const COOKIE = '__Host-lh_mcp_csrf';
 const MAX_AUTH = 500;
 const FIVE_MIN = 5 * 60 * 1000;
@@ -20,7 +21,9 @@ type Pending = {
   scope: string; resource: string; csrf: string; expires: number;
 };
 type AuthCode = Omit<Pending, 'csrf' | 'state'> & { expires: number };
-const pending = new Map<string, Pending>();
+// Consent data is authenticated/encrypted in the browser's hidden form field.
+// This avoids losing a pending login across Render restarts or routing changes.
+const redeemedConsents = new Map<string, number>();
 const codes = new Map<string, AuthCode>();
 const failures = new Map<string, { count: number; expires: number }>();
 
@@ -32,10 +35,47 @@ function equal(a: string, b: string): boolean {
 function value(v: unknown): string { return typeof v === 'string' ? v : ''; }
 function clean(): void {
   const now = Date.now();
-  for (const [k, v] of pending) if (v.expires < now) pending.delete(k);
+  for (const [k, v] of redeemedConsents) if (v < now) redeemedConsents.delete(k);
   for (const [k, v] of codes) if (v.expires < now) codes.delete(k);
   for (const [k, v] of failures) if (v.expires < now) failures.delete(k);
 }
+
+function sealConsent(p: Pending): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', CONSENT_KEY, iv);
+  cipher.setAAD(Buffer.from(ORIGIN + '/authorize'));
+  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(p), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return 'v1.' + iv.toString('base64url') + '.' +
+    ciphertext.toString('base64url') + '.' + tag.toString('base64url');
+}
+function openConsent(tx: string): Pending | null {
+  // Do not trust an unencrypted client field; reject corrupt/expired forms.
+  if (!tx || tx.length > 6000) return null;
+  const parts = tx.split('.');
+  if (parts.length !== 4 || parts[0] !== 'v1') return null;
+  try {
+    const iv = Buffer.from(parts[1], 'base64url');
+    const ciphertext = Buffer.from(parts[2], 'base64url');
+    const tag = Buffer.from(parts[3], 'base64url');
+    if (iv.length !== 12 || tag.length !== 16 || ciphertext.length < 1 || ciphertext.length > 4096) return null;
+    const decipher = createDecipheriv('aes-256-gcm', CONSENT_KEY, iv);
+    decipher.setAAD(Buffer.from(ORIGIN + '/authorize'));
+    decipher.setAuthTag(tag);
+    const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    const p: Pending = JSON.parse(plain.toString('utf8'));
+    if (!p || typeof p !== 'object' || !clientUrlAllowed(p.clientId) ||
+        typeof p.redirectUri !== 'string' || !p.redirectUri.startsWith('https://chatgpt.com/') ||
+        typeof p.state !== 'string' || p.state.length > 2048 ||
+        typeof p.challenge !== 'string' || !/^[A-Za-z0-9_-]{43,128}$/.test(p.challenge) ||
+        p.scope !== SCOPE || p.resource !== RESOURCE ||
+        typeof p.csrf !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(p.csrf) ||
+        !Number.isSafeInteger(p.expires) || p.expires < Date.now() ||
+        p.expires > Date.now() + FIVE_MIN) return null;
+    return p;
+  } catch { return null; }
+}
+
 function secure(res: Response): void {
   res.set({
     'Cache-Control': 'no-store',
@@ -167,9 +207,10 @@ export function installOAuth(app: Express): RequestHandler {
     if (resource !== RESOURCE) { reject('resource'); return; }
     if (!clientUrlAllowed(clientId)) { reject('client_id'); return; }
     if (!await validateClient(clientId, redirectUri)) { reject('client_metadata_or_redirect'); return; }
-    if (pending.size >= MAX_AUTH) { oauthError(res, 429, 'slow_down'); return; }
-    const tx = random(), csrf = random();
-    pending.set(tx, { clientId, redirectUri, state, challenge, scope, resource, csrf, expires: Date.now() + FIVE_MIN });
+    if (codes.size >= MAX_AUTH) { oauthError(res, 429, 'slow_down'); return; }
+    const csrf = random();
+    const tx = sealConsent({ clientId, redirectUri, state, challenge, scope, resource,
+      csrf, expires: Date.now() + FIVE_MIN });
     res.cookie(COOKIE, csrf, { httpOnly: true, secure: true, sameSite: 'lax', path: '/', maxAge: FIVE_MIN });
     res.type('html').send(authPage(tx, csrf));
   });
@@ -178,9 +219,12 @@ export function installOAuth(app: Express): RequestHandler {
     secure(res);
     clean();
     const tx = value(req.body?.tx), csrf = value(req.body?.csrf);
-    const p = pending.get(tx);
-    if (!p || !csrf || !equal(csrf, p.csrf)) {
-      console.warn('OAuth authorization request denied:', !p ? 'consent_expired_or_missing' : 'consent_csrf');
+    const p = openConsent(tx);
+    const consentId = createHash('sha256').update(tx).digest('base64url');
+    if (!p || !csrf || !equal(csrf, p.csrf) || redeemedConsents.has(consentId)) {
+      const reason = !p ? 'consent_invalid_or_expired' :
+        redeemedConsents.has(consentId) ? 'consent_replayed' : 'consent_csrf';
+      console.warn('OAuth authorization request denied:', reason);
       oauthError(res, 400, 'invalid_request'); return;
     }
     // Embedded OAuth browsers can present the consent page with an opaque
@@ -228,7 +272,7 @@ export function installOAuth(app: Express): RequestHandler {
       return;
     }
     failures.delete(ip);
-    pending.delete(tx);
+    redeemedConsents.set(consentId, p.expires);
     const code = random();
     codes.set(code, { clientId: p.clientId, redirectUri: p.redirectUri, challenge: p.challenge,
       scope: p.scope, resource: p.resource, expires: Date.now() + FIVE_MIN });
