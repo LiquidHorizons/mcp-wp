@@ -83,7 +83,10 @@ function secure(res: Response): void {
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'no-referrer',
-    'Content-Security-Policy': "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'unsafe-inline'",
+    // Chromium enforces form-action across redirects. The owner posts to this
+    // origin and receives an OAuth 302 to the *validated* ChatGPT callback.
+    // Allow that exact destination host; keep every other destination blocked.
+    'Content-Security-Policy': "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https://chatgpt.com; style-src 'unsafe-inline'",
   });
 }
 function escapeHtml(s: string): string {
@@ -281,6 +284,8 @@ export function installOAuth(app: Express): RequestHandler {
     url.searchParams.set('code', code);
     if (p.state) url.searchParams.set('state', p.state);
     url.searchParams.set('iss', ISSUER);
+    // Do not log codes, authorization keys, transaction IDs or redirect URL.
+    console.info('OAuth consent approved; redirecting to registered ChatGPT callback');
     res.redirect(302, url.toString());
   });
 
