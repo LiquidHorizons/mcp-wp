@@ -9,7 +9,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { allTools, toolHandlers } from './tools/index.js';
 import { z } from 'zod';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { installOAuth } from './oauth.js';
 
 const server = new McpServer({
   name: 'wordpress',
@@ -124,20 +124,10 @@ async function main() {
       const express = await import('express');
       const app = express.default();
 
-      const secret = process.env.MCP_AUTH_TOKEN;
-      if (!secret || secret.length < 32) throw new Error('MCP_AUTH_TOKEN must contain at least 32 characters');
-      const digest = (value: string) => createHash('sha256').update(value).digest();
-      const expected = digest(secret);
-      app.use(['/sse', '/messages'], (req, res, next) => {
-        const authorization = req.get('authorization') || '';
-        const match = /^Bearer ([^\s]+)$/i.exec(authorization);
-        if (!match || !timingSafeEqual(digest(match[1]), expected)) {
-          res.set('WWW-Authenticate', 'Bearer');
-          res.status(401).json({ error: 'unauthorized' });
-          return;
-        }
-        next();
-      });
+      // OAuth 2.1 protected resource and authorization server (ChatGPT CIMD + PKCE).
+      // No raw MCP_AUTH_TOKEN bypass: every remote tool call requires an OAuth access token.
+      const requireOAuth = installOAuth(app);
+      app.use(['/sse', '/messages'], requireOAuth);
 
       const transports: Record<string, any> = {};
 
